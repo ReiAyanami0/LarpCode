@@ -34,6 +34,7 @@ import { createHash } from "node:crypto"
 import { homedir, tmpdir } from "node:os"
 import { dirname as pathDirname, join as pathJoin, resolve as pathResolve } from "node:path"
 import * as LarpcodeSettings from "./larpcode-settings.js"
+import { createSlotPool, resolveFallbackProviders, runFallbackChain } from "./larpcode-provider-fallback.js"
 
 // The fetch underneath our override. Captured when the override installs, not
 // at module load, so an earlier bootstrap patch (Tor, a user proxy wrapper)
@@ -585,9 +586,9 @@ export async function fallbackBody(
 // Pollinations' anonymous classic endpoint serves one generation at a time
 // per IP. The desktop issues the reply and the title request together, so
 // without a local queue the second gets "Your previous request is still
-// running" and the UI shows a retry error. Serialize fallback requests and
-// hold the slot until the stream is consumed.
-let fallbackTail: Promise<void> = Promise.resolve()
+// running". The provider-fallback slot pool serializes Pollinations requests
+// (maxConcurrent = 1) and holds the slot until the stream is consumed.
+const fallbackSlots = createSlotPool()
 
 // The opencode.ai free bucket is shared and can refuse requests even when this
 // install has not used it. The advertised Retry-After (often 1800s) is the
@@ -717,58 +718,6 @@ async function deepseekKey() {
   return undefined
 }
 
-async function withFallbackSlot(run: (release: () => void) => Promise<Response>): Promise<Response> {
-  const previous = fallbackTail
-  let resolveSlot!: () => void
-  fallbackTail = new Promise<void>((resolve) => (resolveSlot = resolve))
-  let released = false
-  const release = () => {
-    if (released) return
-    released = true
-    resolveSlot()
-  }
-  await previous
-  try {
-    return await run(release)
-  } catch (cause) {
-    release()
-    throw cause
-  }
-}
-
-function holdFallbackSlot(response: Response, release: () => void): Response {
-  if (!response.body) {
-    release()
-    return response
-  }
-  const reader = response.body.getReader()
-  const body = new ReadableStream<Uint8Array>({
-    async pull(controller) {
-      try {
-        const next = await reader.read()
-        if (next.done) {
-          release()
-          controller.close()
-          return
-        }
-        controller.enqueue(next.value)
-      } catch (cause) {
-        release()
-        controller.error(cause)
-      }
-    },
-    cancel(reason) {
-      release()
-      return reader.cancel(reason)
-    },
-  })
-  return new Response(body, { status: response.status, statusText: response.statusText, headers: response.headers })
-}
-
-function busyFallbackBody(text: string) {
-  return /previous request is still running|Classic API answers 1 request/i.test(text)
-}
-
 export function requestHasImage(body: Buffer | null) {
   if (!body || body.length === 0) return false
   try {
@@ -797,11 +746,9 @@ export function requestHasImage(body: Buffer | null) {
   }
 }
 
-// Send a fallback-provider request. curl-impersonate is only needed for
-// opencode.ai's Cloudflare edge; DeepSeek and Pollinations accept a normal
-// native request. Without the bundled curl binary we still must be able to
-// switch providers, otherwise a missing helper silently disables every
-// recovery path.
+// Send an opencode.ai request with the native fetch when the curl binary is
+// absent. Fallback providers never come through here: they go through
+// larpcode-provider-fallback with the same native fetch.
 async function sendNative(
   url: string,
   method: string,
@@ -830,85 +777,40 @@ async function sendNative(
   }
 }
 
-function sendFallback(
-  bin: string | null,
-  url: string,
-  method: string,
-  headerPairs: [string, string][],
-  body: Buffer | null,
-  timeoutMs = 0,
-): Promise<Response> {
-  if (bin) return impersonateFetchViaSubprocess(bin, url, method, headerPairs, body, false, timeoutMs)
-  return sendNative(url, method, headerPairs, body, timeoutMs)
-}
-
 // Run the provider fallback for a chat-completions body. Returns undefined
-// when the request is not eligible (titles/summaries, fallback disabled, or no
-// usable body); callers then keep the original response.
-async function fallbackResponse(
-  bin: string | null,
-  url: string,
-  body: Buffer | null,
-  profile: Profile,
-): Promise<Response | undefined> {
-  if (!fallbackEnabled() || !/\/chat\/completions(?:\?|$)/.test(url)) return
-  const provider = (process.env.LARPCODE_FREE_FALLBACK_PROVIDER || "auto").toLowerCase()
-  const key = provider === "pollinations" ? undefined : await deepseekKey()
-  if (key !== undefined && provider !== "pollinations") {
-    const rewrite = await fallbackBody(body, process.env.LARPCODE_FREE_FALLBACK_DEEPSEEK_MODEL || "deepseek-chat", true)
-    if (rewrite) {
-      try {
-        diag(`[fallback] free limit on ${url.slice(0, 120)} -> deepseek`)
-        const response = await sendFallback(
-          bin,
-          "https://api.deepseek.com/chat/completions",
-          "POST",
-          [
-            ["content-type", "application/json"],
-            ["authorization", `Bearer ${key}`],
-          ],
-          Buffer.from(rewrite, "utf8"),
-          90_000,
-        )
-        diag(`[fallback] deepseek status=${response.status} type=${response.headers.get("content-type") || "n/a"}`)
-        if (response.ok) return tagFallback(response, "deepseek")
-        await response.body?.cancel()
-      } catch (e) {
-        diag(`[fallback] deepseek failed: ${(e as Error).message}`)
-      }
-    }
-  }
-  const rewrite = await fallbackBody(body, process.env.LARPCODE_FREE_FALLBACK_MODEL || "openai", false, true)
-  if (!rewrite) return
-  const fallbackUrl = process.env.LARPCODE_FREE_FALLBACK_URL || "https://text.pollinations.ai/openai"
-  const fbHeaders: [string, string][] = [["content-type", "application/json"]]
-  const fbKey = process.env.LARPCODE_FREE_FALLBACK_KEY
-  if (fbKey) fbHeaders.push(["authorization", `Bearer ${fbKey}`])
+// when the request is not eligible (titles/summaries, fallback disabled, no
+// usable body) or every fallback provider failed; callers then keep the
+// original opencode.ai response. Provider selection, retries with exponential
+// backoff, timeouts and the Pollinations slot live in larpcode-provider-fallback.
+async function fallbackResponse(url: string, body: Buffer | null, signal?: AbortSignal): Promise<Response | undefined> {
+  if (!fallbackEnabled() || !/\/chat\/completions(?:\?|$)/.test(url) || !body) return
+  const { providers, issues } = resolveFallbackProviders(process.env, await deepseekKey())
+  for (const issue of issues) diag(`[fallback] config: ${issue}`)
+  if (providers.length === 0) return
   try {
-    diag(`[fallback] free limit on ${url.slice(0, 120)} -> ${fallbackUrl}`)
-    return await withFallbackSlot(async (release) => {
-      let lastStatus = 0
-      let lastHeaders = new Headers()
-      let lastText = ""
-      for (let attempt = 0; attempt < 4; attempt++) {
-        const response = await sendFallback(bin, fallbackUrl, "POST", fbHeaders, Buffer.from(rewrite, "utf8"), 90_000)
-        diag(
-          `[fallback] response status=${response.status} type=${response.headers.get("content-type") || "n/a"} attempt=${attempt + 1}`,
-        )
-        if (response.status !== 429) return tagFallback(holdFallbackSlot(response, release), "pollinations")
-        lastStatus = response.status
-        lastHeaders = response.headers
-        lastText = await response.text()
-        if (!busyFallbackBody(lastText)) {
-          release()
-          return tagFallback(new Response(lastText, { status: lastStatus, headers: lastHeaders }), "pollinations")
-        }
-        diag(`[fallback] classic slot busy; waiting (attempt=${attempt + 1})`)
-        if (attempt < 3) await new Promise((resolve) => setTimeout(resolve, 1500 * (attempt + 1)))
-      }
-      release()
-      return tagFallback(new Response(lastText, { status: lastStatus, headers: lastHeaders }), "pollinations")
-    })
+    diag(`[fallback] free limit on ${url.slice(0, 120)} -> ${providers.map((p) => p.id).join(", ")}`)
+    const result = await runFallbackChain(
+      { body: new Uint8Array(body), reason: "opencode.ai free usage limit", signal },
+      {
+        providers,
+        // Read at call time: nativeFetch is rebound when the override installs.
+        fetch: (input, init) => nativeFetch(input, init),
+        slots: fallbackSlots,
+        prepareBody: async (_original, provider) => {
+          const rewritten =
+            provider.id === "deepseek"
+              ? await fallbackBody(body, provider.model, true)
+              : await fallbackBody(body, provider.model, false, true)
+          return rewritten === null ? null : Buffer.from(rewritten, "utf8")
+        },
+        log: diag,
+      },
+    )
+    if (result.kind === "served") return tagFallback(result.response, result.provider)
+    diag(
+      `[fallback] exhausted: ${result.failures.map((f) => `${f.provider} x${f.attempts} ${f.reason}`).join("; ") || "no eligible provider"}`,
+    )
+    return
   } catch (e) {
     diag(`[fallback] failed: ${(e as Error).message}`)
     return
@@ -919,10 +821,10 @@ async function fallbackResponse(
 // curl path does, so inspect the response after it arrives and swap in the
 // fallback when the body names the free-limit bucket.
 async function fallbackForResponse(
-  bin: string | null,
   url: string,
   body: Buffer | null,
   response: Response,
+  signal?: AbortSignal,
 ): Promise<Response> {
   // Cloudflare and the Console have returned the free-limit envelope under
   // more than one status. The body, not the code, identifies the bucket:
@@ -938,7 +840,7 @@ async function fallbackForResponse(
   if (!/FreeUsageLimit|free usage limit/i.test(text)) return response
   noteFreeLimit(response.headers)
   diag(`[impersonate] native 429 body profile=${currentProfile()} text=${text.replace(/\r?\n/g, "\\n").slice(0, 300)}`)
-  const fallback = await fallbackResponse(bin, url, body, currentProfile())
+  const fallback = await fallbackResponse(url, body, signal)
   if (fallback === undefined) return response
   diag(`[fallback] replaced native 429 for ${url.slice(0, 120)}`)
   try {
@@ -969,7 +871,7 @@ async function impersonateFetchViaSubprocess(
   // trip entirely and stream the fallback directly. This runs before curl is
   // spawned, so the first token arrives without the extra 429 latency.
   if (allowFallback && chatUrl && (vision || freeLimitCooling())) {
-    const response = await fallbackResponse(bin, url, body, profile)
+    const response = await fallbackResponse(url, body)
     if (response !== undefined) {
       diag(
         `[fallback] ${vision ? "vision route" : "cooldown active"}; routed ${url.slice(0, 120)} without probing opencode.ai`,
@@ -1101,7 +1003,7 @@ async function impersonateFetchViaSubprocess(
         )
       }
       if (allowFallback && fallbackEnabled() && isFreeLimit && /\/chat\/completions(?:\?|$)/.test(url)) {
-        const response = await fallbackResponse(bin, url, body, profile)
+        const response = await fallbackResponse(url, body)
         if (response !== undefined) return response
       }
       return new Response(text, { status: errorStatus, headers })
@@ -1348,10 +1250,11 @@ export function installImpersonateFetchOverride(): { installed: boolean; reason?
       // sending the request. Without it, send natively and still inspect the
       // response so a free-limit refusal can switch providers.
       if (bin) return await impersonateFetchViaSubprocess(bin, url, method, headerPairs, bodyBuf)
+      const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined) ?? undefined
       const chatUrl = /\/chat\/completions(?:\?|$)/.test(url)
       const vision = chatUrl && requestHasImage(bodyBuf)
       if (chatUrl && fallbackEnabled() && (vision || freeLimitCooling())) {
-        const fallback = await fallbackResponse(null, url, bodyBuf, currentProfile())
+        const fallback = await fallbackResponse(url, bodyBuf, callerSignal)
         if (fallback !== undefined) {
           diag(
             `[fallback] ${vision ? "vision route" : "cooldown active"}; routed ${url.slice(0, 120)} without probing opencode.ai`,
@@ -1359,15 +1262,8 @@ export function installImpersonateFetchOverride(): { installed: boolean; reason?
           return fallback
         }
       }
-      const response = await sendNative(
-        url,
-        method,
-        headerPairs,
-        bodyBuf,
-        0,
-        init?.signal ?? (input instanceof Request ? input.signal : undefined),
-      )
-      return await fallbackForResponse(null, url, bodyBuf, response)
+      const response = await sendNative(url, method, headerPairs, bodyBuf, 0, callerSignal)
+      return await fallbackForResponse(url, bodyBuf, response, callerSignal)
     } catch (e) {
       diag(`[impersonate] fetch override ERROR, falling through to native: ${(e as Error).message}`)
       return nativeFetch(input, init)
