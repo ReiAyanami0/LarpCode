@@ -29,8 +29,11 @@ export const FALLBACK_NOTICE_HEADER = "x-larpcode-fallback-notice"
 
 export const DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 export const POLLINATIONS_URL = "https://text.pollinations.ai/openai"
+export const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+export const OLLAMA_BASE_URL = "http://127.0.0.1:11434"
+export const LMSTUDIO_BASE_URL = "http://127.0.0.1:1234"
 
-export type FallbackProviderId = "deepseek" | "pollinations"
+export type FallbackProviderId = "deepseek" | "pollinations" | "openrouter" | "ollama" | "lmstudio"
 
 export type FallbackProvider = {
   id: FallbackProviderId
@@ -50,7 +53,14 @@ export type FallbackProvider = {
 
 export type ProviderEnv = Record<string, string | undefined>
 
-export type ProviderSelection = "auto" | "deepseek" | "pollinations"
+export type ProviderSelection = "auto" | "deepseek" | "pollinations" | "openrouter" | "ollama" | "lmstudio"
+
+// Selections that pick one explicit provider instead of the auto chain. Each
+// is an OpenAI-compatible endpoint: a personal key (OpenRouter) or a local
+// server (Ollama, LM Studio). Pollinations stays appended as the last-resort
+// free net unless the selection is "pollinations" alone.
+const NAMED_SELECTIONS = ["openrouter", "ollama", "lmstudio"] as const
+type NamedSelection = (typeof NAMED_SELECTIONS)[number]
 
 export type ResolvedProviders = {
   selection: ProviderSelection
@@ -77,13 +87,57 @@ function positiveInt(value: string | undefined): number | undefined {
   return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
+// Join a base URL with the chat-completions path, tolerating a trailing slash
+// and a base that already ends in /v1 or the full path.
+function chatCompletionsUrl(base: string): string {
+  const trimmed = base.replace(/\/+$/, "")
+  if (/\/chat\/completions$/.test(trimmed)) return trimmed
+  if (/\/v\d+$/.test(trimmed)) return `${trimmed}/chat/completions`
+  return `${trimmed}/v1/chat/completions`
+}
+
+// Resolve one explicitly selected OpenAI-compatible provider. Missing
+// required config is reported as an issue and the provider is skipped, never
+// guessed, so a misconfigured key or model fails loudly instead of silently
+// sending a broken request.
+function resolveNamedProvider(
+  selection: NamedSelection,
+  env: ProviderEnv,
+  timeoutMs: number,
+  issues: string[],
+): FallbackProvider | undefined {
+  const model = env.LARPCODE_FREE_FALLBACK_MODEL?.trim()
+  if (selection === "openrouter") {
+    const url = env.LARPCODE_FREE_FALLBACK_OPENROUTER_URL?.trim() || OPENROUTER_URL
+    const key = env.OPENROUTER_API_KEY?.trim() || env.LARPCODE_FREE_FALLBACK_KEY?.trim()
+    if (!validUrl(url)) return void issues.push(`invalid OpenRouter URL "${url}", OpenRouter skipped`)
+    if (!key) return void issues.push("OpenRouter fallback selected but no OPENROUTER_API_KEY is configured")
+    if (!model) return void issues.push("OpenRouter fallback selected but no LARPCODE_FREE_FALLBACK_MODEL is set")
+    return { id: "openrouter", url, model, apiKey: key, timeoutMs, acceptsImages: false }
+  }
+  // Local providers: Ollama and LM Studio. No key, one base URL env, a model
+  // the user must name (the loaded/pulled model id).
+  const isOllama = selection === "ollama"
+  const base =
+    (isOllama ? env.OLLAMA_BASE_URL : env.LMSTUDIO_BASE_URL)?.trim() || (isOllama ? OLLAMA_BASE_URL : LMSTUDIO_BASE_URL)
+  if (!validUrl(base)) return void issues.push(`invalid ${selection} base URL "${base}", ${selection} skipped`)
+  if (!model) return void issues.push(`${selection} fallback selected but no LARPCODE_FREE_FALLBACK_MODEL is set`)
+  return { id: selection, url: chatCompletionsUrl(base), model, timeoutMs, acceptsImages: false }
+}
+
 // Builds the ordered fallback list. `deepseekKey` is passed in rather than read
 // here so the caller decides where credentials come from (env, credential DB).
 export function resolveFallbackProviders(env: ProviderEnv, deepseekKey?: string): ResolvedProviders {
   const issues: string[] = []
   const raw = (env.LARPCODE_FREE_FALLBACK_PROVIDER ?? "auto").trim().toLowerCase() || "auto"
   let selection: ProviderSelection = "auto"
-  if (raw === "auto" || raw === "deepseek" || raw === "pollinations") selection = raw
+  if (
+    raw === "auto" ||
+    raw === "deepseek" ||
+    raw === "pollinations" ||
+    (NAMED_SELECTIONS as readonly string[]).includes(raw)
+  )
+    selection = raw as ProviderSelection
   else issues.push(`unknown LARPCODE_FREE_FALLBACK_PROVIDER "${raw}", using auto`)
 
   const timeoutMs = positiveInt(env.LARPCODE_FREE_FALLBACK_TIMEOUT_MS) ?? DEFAULT_TIMEOUT_MS
@@ -95,8 +149,9 @@ export function resolveFallbackProviders(env: ProviderEnv, deepseekKey?: string)
 
   const providers: FallbackProvider[] = []
   const key = deepseekKey?.trim() || undefined
+  const named = (NAMED_SELECTIONS as readonly string[]).includes(selection) ? (selection as NamedSelection) : undefined
 
-  if (selection !== "pollinations") {
+  if (selection === "auto" || selection === "deepseek") {
     const url = env.LARPCODE_FREE_FALLBACK_DEEPSEEK_URL?.trim() || DEEPSEEK_URL
     if (!key) {
       if (selection === "deepseek") issues.push("DeepSeek fallback selected but no DeepSeek key is configured")
@@ -112,6 +167,11 @@ export function resolveFallbackProviders(env: ProviderEnv, deepseekKey?: string)
         acceptsImages: true,
       })
     }
+  }
+
+  if (named) {
+    const provider = resolveNamedProvider(named, env, timeoutMs, issues)
+    if (provider) providers.push(provider)
   }
 
   const pollinationsUrl = env.LARPCODE_FREE_FALLBACK_URL?.trim() || POLLINATIONS_URL
@@ -407,7 +467,20 @@ export async function runFallbackChain(
   const failures: ProviderFailure[] = []
 
   for (const provider of options.providers) {
-    const body = await prepare(request.body, provider)
+    // A caller signal that aborts between providers stops the chain; otherwise
+    // one slow provider could be followed by work the caller no longer wants.
+    if (request.signal?.aborted) throw new TransportError("aborted", provider.url, "aborted between providers")
+    let body: Uint8Array | null
+    try {
+      body = await prepare(request.body, provider)
+    } catch (error) {
+      // A rewrite that throws must not sink the whole chain: record it and try
+      // the next provider instead of rejecting with an opaque error.
+      const reason = `body rewrite failed: ${error instanceof Error ? error.message : String(error)}`
+      log(`[fallback] ${provider.id} skipped: ${reason}`)
+      failures.push({ provider: provider.id, attempts: 0, reason })
+      continue
+    }
     if (body === null) {
       log(`[fallback] ${provider.id} skipped: request not eligible`)
       continue

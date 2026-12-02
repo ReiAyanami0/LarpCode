@@ -117,7 +117,7 @@ describe("resolveFallbackProviders", () => {
   test("invalid values are reported and skipped, never thrown", () => {
     const { providers, issues, selection } = resolveFallbackProviders(
       {
-        LARPCODE_FREE_FALLBACK_PROVIDER: "openrouter",
+        LARPCODE_FREE_FALLBACK_PROVIDER: "gpt4all",
         LARPCODE_FREE_FALLBACK_URL: "not a url",
         LARPCODE_FREE_FALLBACK_DEEPSEEK_URL: "ftp://x",
         LARPCODE_FREE_FALLBACK_TIMEOUT_MS: "-3",
@@ -127,6 +127,68 @@ describe("resolveFallbackProviders", () => {
     expect(selection).toBe("auto")
     expect(providers).toEqual([])
     expect(issues).toHaveLength(4)
+  })
+})
+
+describe("resolveFallbackProviders named providers", () => {
+  test("openrouter: key from OPENROUTER_API_KEY, model required, no Pollinations prepend of deepseek", () => {
+    const { providers, issues, selection } = resolveFallbackProviders(
+      {
+        LARPCODE_FREE_FALLBACK_PROVIDER: "openrouter",
+        OPENROUTER_API_KEY: "or-key",
+        LARPCODE_FREE_FALLBACK_MODEL: "anthropic/claude-3.5-sonnet",
+      },
+      "sk-deepseek-should-be-ignored",
+    )
+    expect(selection).toBe("openrouter")
+    expect(issues).toEqual([])
+    // deepseek is skipped for a named selection; openrouter first, pollinations as net.
+    expect(providers.map((p) => p.id)).toEqual(["openrouter", "pollinations"])
+    expect(providers[0]).toMatchObject({
+      url: "https://openrouter.ai/api/v1/chat/completions",
+      model: "anthropic/claude-3.5-sonnet",
+      apiKey: "or-key",
+    })
+  })
+
+  test("openrouter without a key or model is reported and skipped", () => {
+    const noKey = resolveFallbackProviders({
+      LARPCODE_FREE_FALLBACK_PROVIDER: "openrouter",
+      LARPCODE_FREE_FALLBACK_MODEL: "m",
+    })
+    expect(noKey.providers.map((p) => p.id)).toEqual(["pollinations"])
+    expect(noKey.issues[0]).toContain("OPENROUTER_API_KEY")
+    const noModel = resolveFallbackProviders({ LARPCODE_FREE_FALLBACK_PROVIDER: "openrouter", OPENROUTER_API_KEY: "k" })
+    expect(noModel.issues[0]).toContain("LARPCODE_FREE_FALLBACK_MODEL")
+  })
+
+  test("ollama: default local base URL, chat/completions path, no key", () => {
+    const { providers, issues } = resolveFallbackProviders({
+      LARPCODE_FREE_FALLBACK_PROVIDER: "ollama",
+      LARPCODE_FREE_FALLBACK_MODEL: "qwen2.5-coder:14b",
+    })
+    expect(issues).toEqual([])
+    expect(providers[0]).toMatchObject({
+      id: "ollama",
+      url: "http://127.0.0.1:11434/v1/chat/completions",
+      model: "qwen2.5-coder:14b",
+    })
+    expect(providers[0]?.apiKey).toBeUndefined()
+  })
+
+  test("lmstudio: custom base URL already ending in /v1 is not doubled", () => {
+    const { providers } = resolveFallbackProviders({
+      LARPCODE_FREE_FALLBACK_PROVIDER: "lmstudio",
+      LMSTUDIO_BASE_URL: "http://192.168.1.10:1234/v1/",
+      LARPCODE_FREE_FALLBACK_MODEL: "local-model",
+    })
+    expect(providers[0]?.url).toBe("http://192.168.1.10:1234/v1/chat/completions")
+  })
+
+  test("a local provider selected without a model is reported, Pollinations remains the net", () => {
+    const { providers, issues } = resolveFallbackProviders({ LARPCODE_FREE_FALLBACK_PROVIDER: "ollama" })
+    expect(providers.map((p) => p.id)).toEqual(["pollinations"])
+    expect(issues[0]).toContain("no LARPCODE_FREE_FALLBACK_MODEL")
   })
 })
 
@@ -275,6 +337,27 @@ describe("runFallbackChain", () => {
     )
     expect(calls.map((c) => c.url)).toEqual([po.url])
     expect(result.kind === "served" && result.failures).toEqual([])
+  })
+
+  test("a prepareBody that throws skips to the next provider and records the failure", async () => {
+    const { fetchImpl, calls } = scripted({ [po.url]: [new Response("ok")] })
+    const result = await runFallbackChain(
+      { body: chatBody, reason: "r" },
+      {
+        providers: [ds, po],
+        fetch: fetchImpl,
+        prepareBody: (b, p) => {
+          if (p.id === "deepseek") throw new Error("rewrite boom")
+          return b
+        },
+        ...noSleep,
+      },
+    )
+    expect(calls.map((c) => c.url)).toEqual([po.url])
+    expect(result.kind === "served" && result.provider).toBe("pollinations")
+    expect(result.kind === "served" && result.failures).toEqual([
+      { provider: "deepseek", attempts: 0, reason: "body rewrite failed: rewrite boom" },
+    ])
   })
 
   test("a non-JSON body is not eligible for the default rewrite", async () => {

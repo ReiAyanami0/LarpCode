@@ -126,6 +126,36 @@ stderr (or a `fallback` event with `--format json`). `larpcode usage` reports
 the current free-route state and the last fallback used. A refusal is the shared
 pool's limit, not a limit on your local usage.
 
+### Providers
+
+For coding without a shared-pool limit, connect your own provider. Two ways:
+
+- **As a primary provider (recommended).** DeepSeek, OpenRouter, Ollama, and LM
+  Studio are built-in OpenCode providers. Open **Settings → Providers**, or set
+  the provider's key as an environment variable (`DEEPSEEK_API_KEY`,
+  `OPENROUTER_API_KEY`, …). A local server (Ollama, LM Studio) is an
+  OpenAI-compatible provider: point its `baseURL` at `http://127.0.0.1:11434/v1`
+  (Ollama) or `http://127.0.0.1:1234/v1` (LM Studio) and pick the model you
+  pulled or loaded. Your only limit is your key's budget, or your machine for a
+  local model.
+
+- **As the free-pool fallback target.** By default the fallback is DeepSeek
+  (when a key is present) then Pollinations. Override it with environment
+  variables, all optional:
+
+  | Variable                                | Meaning                                                                                |
+  | --------------------------------------- | -------------------------------------------------------------------------------------- |
+  | `LARPCODE_FREE_FALLBACK_PROVIDER`       | `auto` (default), `deepseek`, `pollinations`, `openrouter`, `ollama`, or `lmstudio`.   |
+  | `LARPCODE_FREE_FALLBACK_MODEL`          | Model id for the selected provider (required for `openrouter`, `ollama`, `lmstudio`).  |
+  | `OPENROUTER_API_KEY`                    | Key used when the fallback provider is `openrouter`.                                   |
+  | `OLLAMA_BASE_URL` / `LMSTUDIO_BASE_URL` | Local server base URL (defaults `http://127.0.0.1:11434` and `http://127.0.0.1:1234`). |
+  | `LARPCODE_FREE_FALLBACK_URL` / `_KEY`   | A custom OpenAI-compatible endpoint and bearer key.                                    |
+  | `LARPCODE_FREE_FALLBACK_TIMEOUT_MS`     | Per-request header timeout (default 90000).                                            |
+
+  Each fallback request retries with exponential backoff, honors `Retry-After`
+  up to a cap, and the served reply carries an `x-larpcode-fallback` header and
+  the "Fallback in use" notice.
+
 `larpcode doctor` and `larpcode settings` report optional helpers that are not
 installed, including Cloudflare WARP, Tor, and curl-impersonate. They are
 warnings, not fatal errors.
